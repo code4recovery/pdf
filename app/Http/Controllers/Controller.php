@@ -563,6 +563,13 @@ class Controller extends BaseController
                 'no_name' => 'Réunion sans nom',
                 'meeting_types' => '会議の種類'
             ],
+            'lv' => [
+                'days' => ['Svētdiena', 'Pirmdiena', 'Otrdiena', 'Trešdiena', 'Ceturtdiena', 'Piektdiena', 'Sestdiena'],
+                'noon' => 'Pusdienlaiks',
+                'midnight' => 'Pusnakts',
+                'no_name' => 'Sapulce bez nosaukuma',
+                'meeting_types' => 'Sapulču veidi',
+            ],
             'nl' => [
                 'days' => ['Zondag', 'Maandag', 'Dinsdag', 'Woensdag', 'Donderdag', 'Vrijdag', 'Zaterdag'],
                 'noon' => 'Middag',
