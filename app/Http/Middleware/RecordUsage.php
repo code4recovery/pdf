@@ -55,6 +55,11 @@ class RecordUsage
             return;
         }
 
+        // Refused by the `feeds` rate limit: no feed was requested, so there is nothing to record.
+        if ($response->getStatusCode() === Response::HTTP_TOO_MANY_REQUESTS) {
+            return;
+        }
+
         try {
             $this->record($request, $response, $routeName);
         } catch (Throwable $e) {

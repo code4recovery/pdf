@@ -7,8 +7,10 @@ use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Foundation\Bus\DispatchesJobs;
 use Illuminate\Foundation\Validation\ValidatesRequests;
 use Illuminate\Routing\Controller as BaseController;
+use App\Exceptions\FeedException;
 use App\Support\FeedIdentity;
 use App\Support\UsageRecorder;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Validator;
 use Barryvdh\DomPDF\Facade\Pdf;
@@ -46,6 +48,26 @@ class Controller extends BaseController
     /** Response body when `/pdf` is requested without a feed URL (bots, bookmarks, PDF viewers re-requesting). */
     public const MISSING_FEED_MESSAGE = 'No meeting feed URL was provided. Start from the form at the home page.';
 
+    /** Shown when a feed address leads to this server or a private network instead of a public website. */
+    public const PRIVATE_ADDRESS_MESSAGE = "That address isn't a public website, so we can't read a feed from it.";
+
+    /** Shown when a feed's site answers with a bot-protection page instead of the feed. */
+    public const BLOCKED_MESSAGE = "This site's security software is blocking our request, so we can't read the meeting feed. The address may still be correct. Please ask the site's web host to allow requests to it from pdf.code4recovery.org.";
+
+    /**
+     * Text found only in bot-protection pages: Imunify360's "One moment, please..." check, then Cloudflare's.
+     *
+     * @var list<string>
+     */
+    private const BLOCK_PAGE_MARKERS = [
+        'wsidchk',
+        '<title>Attention Required! | Cloudflare</title>',
+        '<title>Just a moment...</title>',
+    ];
+
+    /** Shown when one visitor requests feeds more often than the `feeds` rate limit allows. */
+    public const TOO_MANY_REQUESTS_MESSAGE = 'Too many requests. Please wait a minute and try again.';
+
     public function __construct(private readonly UsageRecorder $usage)
     {
         self::$spec = new Spec();
@@ -69,15 +91,158 @@ class Controller extends BaseController
     }
 
     /**
+     * Request a meeting feed or Google Sheet.
+     *
+     * Feeds are requested over IPv4 because some sites' bot protection blocks
+     * cloud servers' IPv6 addresses. Sheets keep the default, because a Google
+     * API key can be restricted by address.
+     *
+     * @throws FeedException When a feed address, or one it redirects to, isn't public
+     */
+    private function requestFeed(string $url, bool $googleSheet): Response
+    {
+        $options = ['verify' => false];
+        $refused = false;
+
+        if (! $googleSheet) {
+            $options['force_ip_resolve'] = 'v4';
+        }
+
+        // Local development reads feeds from this machine, such as `.test` sites.
+        if (! $googleSheet && ! app()->environment('local')) {
+            // Runs once curl has connected but before it sends anything, for the first request and every
+            // redirect, so it sees where the address really leads however it was written.
+            $options['curl'][CURLOPT_PREREQFUNCTION] = function ($curl, string $ip) use (&$refused): int {
+                $refused = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) === false;
+
+                return $refused ? CURL_PREREQFUNC_ABORT : CURL_PREREQFUNC_OK;
+            };
+        }
+
+        try {
+            return Http::withOptions($options)->get($url);
+        } catch (Exception $e) {
+            throw $refused ? new FeedException(self::PRIVATE_ADDRESS_MESSAGE, 'fetch_failed') : $e;
+        }
+    }
+
+    /**
+     * Request the feed or Google Sheet a visitor entered and return its decoded JSON.
+     *
+     * @return array<mixed> A list of meetings, or the Sheets API response with a non-empty `values`
+     * @throws FeedException When it can't be downloaded, is blocked, or doesn't contain usable data
+     */
+    private function fetchFeed(string $json, bool $googleSheet): array
+    {
+        $url = $googleSheet
+            ? 'https://sheets.googleapis.com/v4/spreadsheets/' . explode('/', $json)[5] . '/values/A1:ZZ?key=' . getenv('GOOGLE_API_KEY')
+            : $json;
+
+        try {
+            $response = $this->requestFeed($url, $googleSheet);
+        } catch (FeedException $e) {
+            throw $e;
+        } catch (Exception $e) {
+            throw new FeedException($this->connectionFailureMessage($googleSheet, $e), 'fetch_failed');
+        }
+
+        if (! $googleSheet && $this->isBlocked($response)) {
+            throw new FeedException(self::BLOCKED_MESSAGE, 'blocked', $response->status());
+        }
+
+        if ($response->failed()) {
+            throw new FeedException($this->failedResponseMessage($googleSheet, $response->status()), 'fetch_failed', $response->status());
+        }
+
+        $data = $response->json();
+
+        if ($googleSheet && empty($data['values'])) {
+            throw new FeedException('Could not get Google Sheet values. Response was ' . substr(trim($response->body()), 0, 100) . '…', 'parse_failed');
+        }
+
+        if (! is_array($data)) {
+            throw new FeedException('Could not parse JSON data. Response was ' . substr(trim($response->body()), 0, 100) . '…', 'parse_failed');
+        }
+
+        if (! $googleSheet && $this->isErrorMessage($data)) {
+            $message = $data['message'] ?? $data['error'] ?? null;
+
+            throw new FeedException(
+                'The feed returned an error instead of meetings' . (is_string($message) ? ': ' . Str::limit($message, 100) : '.'),
+                'parse_failed',
+            );
+        }
+
+        return $data;
+    }
+
+    /**
+     * Whether a response is a bot-protection page rather than the feed. These can arrive
+     * with a 200 status, so the page itself has to be checked.
+     */
+    private function isBlocked(Response $response): bool
+    {
+        if ($response->header('cf-mitigated') !== '') {
+            return true;
+        }
+
+        if ($response->successful() && is_array($response->json())) {
+            return false;
+        }
+
+        $markers = $response->status() === 403
+            ? [...self::BLOCK_PAGE_MARKERS, '<center>openresty</center>']
+            : self::BLOCK_PAGE_MARKERS;
+
+        return Str::contains($response->body(), $markers);
+    }
+
+    /**
+     * Whether decoded JSON is an error like `{"message": "…"}`. Meetings are always arrays,
+     * whether the feed is a list or keyed by ID, so a named text or number value means it isn't a feed.
+     *
+     * @param array<mixed> $data
+     */
+    private function isErrorMessage(array $data): bool
+    {
+        return ! array_is_list($data) && count(array_filter($data, 'is_array')) < count($data);
+    }
+
+    private function failedResponseMessage(bool $googleSheet, int $status): string
+    {
+        if ($googleSheet) {
+            return 'Could not fetch data. Please check that the Google Sheet sharing settings enable anyone with the link to view.';
+        }
+
+        return match ($status) {
+            401 => 'Data is protected. If you are using 12 Step Meeting List, consider setting data sharing to open.',
+            403 => 'Got a forbidden (403) error. Please check the JSON feed address.',
+            404 => 'Received a page not found (404) error. Please check the JSON feed address.',
+            500 => 'Received an internal server (500) error. Please check the JSON feed address.',
+            default => 'Could not fetch data. Please check the JSON feed address.',
+        };
+    }
+
+    /**
+     * Error text can quote the feed, so it is sent as plain text: a browser must never run it as a web page.
+     */
+    private function feedErrorResponse(FeedException $e): \Illuminate\Http\Response
+    {
+        $this->usage->outcome($e->outcome, $e->upstreamStatus);
+
+        return response($e->getMessage(), 422, ['Content-Type' => 'text/plain; charset=UTF-8']);
+    }
+
+    /**
      * @param list<string> $headers Slugified Sheets header row
-     * @throws Exception When a column the row-mapping requires is missing
+     * @throws FeedException When a column the row-mapping requires is missing
      */
     private function assertRequiredSheetColumns(array $headers): void
     {
         $missing = array_diff(self::REQUIRED_SHEET_COLUMNS, $headers);
 
         if (!empty($missing)) {
-            throw new Exception('The Google Sheet is missing required columns: ' . implode(', ', $missing) . '.');
+            throw new FeedException('The Google Sheet is missing required columns: ' . implode(', ', $missing) . '.', 'parse_failed');
         }
     }
 
@@ -91,49 +256,9 @@ class Controller extends BaseController
         // Is it a Google Sheet?
         $googleSheet = Str::startsWith($json, 'https://docs.google.com/spreadsheets/d/');
 
-        $useJson = $googleSheet
-            ? 'https://sheets.googleapis.com/v4/spreadsheets/' . explode('/', $json)[5] . '/values/A1:ZZ?key=' . getenv('GOOGLE_API_KEY')
-            : $json;
-
-        // Fetch data
-        try {
-            $response = Http::withOptions(['verify' => false])->get($useJson);
-        } catch (Exception $e) {
-            throw new Exception($this->connectionFailureMessage($googleSheet, $e));
-        }
-
-        // Handle fetch error
-        if ($response->failed()) {
-            if ($googleSheet) {
-                throw new Exception('Could not fetch data. Please check that the Google Sheet sharing settings enable anyone with the link to view.');
-            }
-
-            $error = 'Could not fetch data. Please check the JSON feed address.';
-            switch ($response->status()) {
-                case 401:
-                    $error = 'Data is protected. If you are using 12 Step Meeting List, consider setting data sharing to open.';
-                    break;
-                case 403:
-                    $error = 'Got a forbidden (403) error. Please check the JSON feed address.';
-                    break;
-                case 404:
-                    $error = 'Received a page not found (404) error. Please check the JSON feed address.';
-                    break;
-                case 500:
-                    $error = 'Received an internal server (500) error. Please check the JSON feed address.';
-                    break;
-            }
-            throw new Exception($error);
-        }
-
-        // Parse JSON
-        $meetings = $response->json();
+        $meetings = $this->fetchFeed($json, $googleSheet);
 
         if ($googleSheet) {
-            if (empty($meetings['values'])) {
-                throw new Exception('Could not get Google Sheet values. Response was ' . substr(trim($response->body()), 0, 100) . '…');
-            }
-
             $headers = array_map(function ($header) {
                 return Str::slug($header, '_');
             }, array_shift($meetings['values']));
@@ -178,8 +303,6 @@ class Controller extends BaseController
 
                 return $meeting;
             }, $meetings['values']);
-        } elseif (!is_array($meetings)) {
-            throw new Exception('Could not parse JSON data. Response was ' . substr(trim($response->body()), 0, 100) . '…');
         }
 
         // Where $meetings[n]['day'] is an array, create separate values for each day
@@ -401,7 +524,9 @@ class Controller extends BaseController
             $meetings = $this->fetchMeetingData($json);
             $availableRegions = $this->extractRegions($meetings);
         } catch (Exception $e) {
-            $this->usage->outcome('fetch_failed');
+            $e instanceof FeedException
+                ? $this->usage->outcome($e->outcome, $e->upstreamStatus)
+                : $this->usage->outcome('parse_failed');
 
             return Inertia::render('Home', [
                 'screen' => 1,
@@ -613,66 +738,21 @@ class Controller extends BaseController
         //is it google sheet?
         $googleSheet = Str::startsWith($json, 'https://docs.google.com/spreadsheets/d/');
 
-        $useJson = $googleSheet
-            ? 'https://sheets.googleapis.com/v4/spreadsheets/' . explode('/', $json)[5] . '/values/A1:ZZ?key=' . getenv('GOOGLE_API_KEY')
-            : $json;
-
-        //fetch data
         try {
-            $response = Http::withOptions(['verify' => false])->get($useJson);
-        } catch (Exception $e) {
-            $this->usage->outcome('fetch_failed');
-
-            return response($this->connectionFailureMessage($googleSheet, $e), 422);
+            $meetings = $this->fetchFeed($json, $googleSheet);
+        } catch (FeedException $e) {
+            return $this->feedErrorResponse($e);
         }
-
-        //handle fetch error
-        if ($response->failed()) {
-            if ($googleSheet) {
-                $error = 'Could not fetch data. Please check that the Google Sheet sharing settings enable anyone with the link to view.';
-                //dd($response);
-            } else {
-                $error = 'Could not fetch data. Please check the JSON feed address.';
-                switch ($response->status()) {
-                    case 401:
-                        $error = 'Data is protected. If you are using 12 Step Meeting List, consider setting data sharing to open.';
-                        break;
-                    case 403:
-                        $error = 'Got a forbidden (403) error. Please check the JSON feed address.';
-                        break;
-                    case 404:
-                        $error = 'Received a page not found (404) error. Please check the JSON feed address.';
-                        break;
-                    case 500:
-                        $error = 'Received an internal server (500) error. Please check the JSON feed address.';
-                        break;
-                }
-            }
-            $this->usage->outcome('fetch_failed', $response->status());
-
-            return response($error, 422);
-        }
-
-        //parse JSON
-        $meetings = $response->json();
 
         if ($googleSheet) {
-            if (empty($meetings['values'])) {
-                $this->usage->outcome('parse_failed');
-
-                return response('Could not get Google Sheet values. Response was ' . substr(trim($response->body()), 0, 100) . '…', 422);
-            }
-
             $headers = array_map(function ($header) {
                 return Str::slug($header, '_');
             }, array_shift($meetings['values']));
 
             try {
                 $this->assertRequiredSheetColumns($headers);
-            } catch (Exception $e) {
-                $this->usage->outcome('parse_failed');
-
-                return response($e->getMessage(), 422);
+            } catch (FeedException $e) {
+                return $this->feedErrorResponse($e);
             }
 
             $header_count = count($headers);
@@ -710,10 +790,6 @@ class Controller extends BaseController
 
                 return $meeting;
             }, $meetings['values']);
-        } elseif (!is_array($meetings)) {
-            $this->usage->outcome('parse_failed');
-
-            return response('Could not parse JSON data. Response was ' . substr(trim($response->body()), 0, 100) . '…', 422);
         }
 
         // Where $meetings[n]['day'] is an array, create separate values for each day
@@ -988,7 +1064,7 @@ class Controller extends BaseController
         }
 
         // Free all meeting data — no longer needed after extracting chunk arrays
-        unset($meetings, $response, $days, $regions, $topLevelGroups);
+        unset($meetings, $days, $regions, $topLevelGroups);
         gc_collect_cycles();
 
         // Chunked rendering — render each group separately, write to temp files
