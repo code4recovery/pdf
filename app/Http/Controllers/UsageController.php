@@ -53,6 +53,18 @@ class UsageController extends BaseController
     }
 
     /**
+     * Render the list of every site whose feed has failed.
+     */
+    public function failures(UsageReport $report): Response
+    {
+        Inertia::setRootView('dashboard');
+
+        return Inertia::render('UsageFailures', [
+            'sites' => $report->failingSites(),
+        ]);
+    }
+
+    /**
      * Render the list of every feed that has used the service.
      */
     public function feeds(UsageReport $report): Response

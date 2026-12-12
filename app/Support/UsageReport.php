@@ -43,6 +43,13 @@ final class UsageReport
     ];
 
     /**
+     * Outcomes caused by the feed itself, as opposed to a refused cover or a crash in this app.
+     *
+     * @var list<string>
+     */
+    private const FEED_FAILURES = ['fetch_failed', 'parse_failed', 'blocked'];
+
+    /**
      * Newest month first, every month from the first with activity through the current one,
      * quiet months included as zeros. `$months` limits it to the most recent months; null means all time.
      *
@@ -656,6 +663,67 @@ final class UsageReport
         usort($rows, fn (array $a, array $b): int => $b['count'] <=> $a['count']);
 
         return ['requests' => $requests, 'rows' => $rows];
+    }
+
+    /**
+     * Every site whose feed has failed at the form or PDF step, most failures first, with the reason for its
+     * latest failure and when it last worked. All time; rolled-up months count as their first day. A null host
+     * groups addresses too malformed to have one.
+     *
+     * @return list<array{host: ?string, form_failures: int, pdf_failures: int, outcome: string, upstream_status: ?int, last_failure: string, last_success: ?string}>
+     */
+    public function failingSites(): array
+    {
+        $outcomes = ['success', ...self::FEED_FAILURES];
+
+        // Oldest source first, so a raw failure replaces a rolled-up one from the same day.
+        $groups = [
+            ...UsageMonthly::query()->toBase()
+                ->whereIn('outcome', $outcomes)
+                ->selectRaw("NULLIF(feed_host, '') as host, event, outcome, NULL as upstream_status, SUM(count) as total, MAX(month) as latest")
+                ->groupBy('feed_host', 'event', 'outcome')
+                ->get(),
+            ...UsageEvent::query()->toBase()
+                ->whereIn('outcome', $outcomes)
+                // A PDF without meetings means the feed wasn't really read.
+                ->where(fn ($query) => $query->where('outcome', '!=', 'success')->orWhereNull('meeting_count')->orWhere('meeting_count', '>', 0))
+                ->selectRaw('feed_host as host, event, outcome, upstream_status, COUNT(*) as total, MAX(created_at) as latest')
+                ->groupBy('feed_host', 'event', 'outcome', 'upstream_status')
+                ->get(),
+        ];
+
+        $sites = [];
+
+        foreach ($groups as $group) {
+            $site = &$sites[$group->host ?? ''];
+            $site ??= ['host' => $group->host, 'form_failures' => 0, 'pdf_failures' => 0, 'outcome' => '', 'upstream_status' => null, 'last_failure' => '', 'last_success' => null];
+            $latest = (string) $group->latest;
+
+            if ($group->outcome === 'success') {
+                $site['last_success'] = max($site['last_success'] ?? '', $latest);
+            } else {
+                $site[$group->event === 'form_opened' ? 'form_failures' : 'pdf_failures'] += (int) $group->total;
+
+                if ($latest >= $site['last_failure']) {
+                    $site['last_failure'] = $latest;
+                    $site['outcome'] = $group->outcome;
+                    $site['upstream_status'] = $group->upstream_status === null ? null : (int) $group->upstream_status;
+                }
+            }
+
+            unset($site);
+        }
+
+        $failing = array_values(array_filter($sites, fn (array $site): bool => $site['last_failure'] !== ''));
+
+        usort($failing, fn (array $a, array $b): int => ($b['form_failures'] + $b['pdf_failures']) <=> ($a['form_failures'] + $a['pdf_failures'])
+            ?: strcmp($a['host'] ?? '', $b['host'] ?? ''));
+
+        return array_map(fn (array $site): array => [
+            ...$site,
+            'last_failure' => substr($site['last_failure'], 0, 10),
+            'last_success' => $site['last_success'] === null ? null : substr($site['last_success'], 0, 10),
+        ], $failing);
     }
 
     /**

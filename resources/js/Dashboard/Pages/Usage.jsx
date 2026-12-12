@@ -7,32 +7,8 @@ import SettingsTable from '../Components/SettingsTable';
 import Sparkline from '../Components/Sparkline';
 import ThemeToggle from '../Components/ThemeToggle';
 import { SourcePill } from '../Components/Pill';
+import { failureMeaning, outcomeLabel } from '../outcomes';
 import '../dashboard.css';
-
-const OUTCOME_MEANINGS = {
-    fetch_failed: "The feed couldn't be downloaded",
-    parse_failed: "The feed downloaded but couldn't be read",
-    cover_rejected: 'An uploaded cover was refused',
-    error: 'Unexpected crash — check Sentry',
-};
-
-const FEED_STATUS_MEANINGS = {
-    401: 'TSML data sharing is turned off',
-    403: 'The feed site refused the request',
-    404: "The feed address doesn't exist",
-    500: 'The feed site had a server error',
-};
-
-/** 'fetch_failed' → 'Fetch failed'. */
-function outcomeLabel(outcome) {
-    const words = outcome.replaceAll('_', ' ');
-
-    return words.charAt(0).toUpperCase() + words.slice(1);
-}
-
-function failureMeaning(row) {
-    return FEED_STATUS_MEANINGS[row.upstream_status] ?? OUTCOME_MEANINGS[row.outcome] ?? '';
-}
 
 function percent(part, whole) {
     return whole === 0 ? '—' : `${((part / whole) * 100).toFixed(1)}%`;
@@ -183,7 +159,12 @@ export default function Usage({
             </section>
 
             <section className="mb-5">
-                <h2 className="h5">Failures (all time)</h2>
+                <div className="d-flex justify-content-between align-items-baseline">
+                    <h2 className="h5">Failures (all time)</h2>
+                    <Link href="/usage/failures" className="small">
+                        View failures by site
+                    </Link>
+                </div>
                 <p className="text-muted small mb-2">{failureSummary(failures)}</p>
                 <div className="table-responsive dash-table">
                     <table className="table">

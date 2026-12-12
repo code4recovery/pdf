@@ -27,3 +27,4 @@ Route::get('/usage', [UsageController::class, 'index'])->middleware('auth')->nam
 Route::get('/usage/months', [UsageController::class, 'months'])->middleware('auth')->name('usage.months');
 Route::get('/usage/feeds', [UsageController::class, 'feeds'])->middleware('auth')->name('usage.feeds');
 Route::get('/usage/referrers', [UsageController::class, 'referrers'])->middleware('auth')->name('usage.referrers');
+Route::get('/usage/failures', [UsageController::class, 'failures'])->middleware('auth')->name('usage.failures');
