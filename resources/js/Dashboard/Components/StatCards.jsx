@@ -1,3 +1,5 @@
+import { Link } from '@inertiajs/react';
+
 function percentChange(now, before) {
     if (before === 0) {
         return now === 0 ? 'No change on the 30 days before' : 'None in the 30 days before';
@@ -45,7 +47,8 @@ export default function StatCards({ highlights, failures }) {
                 value={rate(highlights.failures_30, highlights.requests_30)}
                 detail={`${highlights.failures_30} of ${highlights.requests_30} PDF requests`}
             >
-                All time: {rate(allTimeFailed, failures.requests)}
+                All time: {rate(allTimeFailed, failures.requests)} ·{' '}
+                <Link href="/usage/failures" className="text-nowrap">View by site</Link>
             </Card>
         </>
     );
